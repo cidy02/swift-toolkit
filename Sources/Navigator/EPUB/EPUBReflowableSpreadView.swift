@@ -412,6 +412,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             return
         }
         landing = .reported
+        // Reported: going back to the range before it is a change again.
+        previousProgression = nil
         delegate?.spreadViewPagesDidChange(self)
     }
 
