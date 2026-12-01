@@ -275,6 +275,7 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         landing = .pending
         progression = nil
         previousProgression = nil
+        ignoreProgressionUntil = 0
 
         let link = spread.first.link
         if let linkJSON = try? link.jsonString() {
@@ -411,8 +412,6 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             return
         }
         landing = .reported
-        // What a cancelled curl goes back to.
-        previousProgression = nil
         delegate?.spreadViewPagesDidChange(self)
     }
 
@@ -1333,6 +1332,10 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
 
     override func setSuppressingProgressionUpdates(_ suppressing: Bool) {
         if suppressing {
+            if !isSuppressingProgressionUpdates {
+                // A cancel goes back to the page on screen now, reported or not.
+                previousProgression = nil
+            }
             ignoreProgressionUntil = 0
             progressionChangedWhileSuppressed = false
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(notifyPagesDidChange), object: nil)
