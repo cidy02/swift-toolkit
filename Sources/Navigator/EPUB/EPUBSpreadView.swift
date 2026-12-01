@@ -60,6 +60,12 @@ class EPUBSpreadView: UIView, Loggable, PageView {
 
     private(set) var isSpreadLoaded = false
 
+    /// Whether `progression(in:)` is the reader's place. It is not until the
+    /// spread has scrolled to the location it was loaded for.
+    var isProgressionKnown: Bool {
+        true
+    }
+
     /// Set only after layout, decorations, `showSpread()` and one paint.
     /// `isSpreadLoaded` flips earlier, before the spread has scrolled to its
     /// target, which is too soon to reveal the page. Cleared when this view
@@ -433,8 +439,12 @@ class EPUBSpreadView: UIView, Loggable, PageView {
                 return
             }
             markSpreadReadyForPresentation()
+            spreadDidBecomeReady()
         }
     }
+
+    /// To be overriden to report the location the spread landed on.
+    func spreadDidBecomeReady() {}
 
     /// To be overriden to customize the behavior after the spread is loaded.
     func spreadDidLoad() async {}

@@ -1129,7 +1129,13 @@ open class EPUBNavigatorViewController: InputObservableViewController,
         when: { [weak self] in self?.state == .idle },
         pollingInterval: 0.1
     ) { [weak self] in
-        guard let self = self else {
+        // A spread still on its way to its location would report the top of
+        // the resource. It reports once it has landed.
+        guard
+            let self = self,
+            let spreadView = paginationView?.currentView as? EPUBSpreadView,
+            spreadView.isProgressionKnown
+        else {
             return
         }
 

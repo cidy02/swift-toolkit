@@ -16,17 +16,6 @@ enum PageLocation: Equatable {
         self = locator.map { .locator($0) }
             ?? .start
     }
-
-    var isStart: Bool {
-        switch self {
-        case .start:
-            return true
-        case let .locator(locator) where locator.locations.progression ?? 0 == 0:
-            return true
-        default:
-            return false
-        }
-    }
 }
 
 protocol PageView {
@@ -553,7 +542,7 @@ final class PaginationView: UIView, Loggable {
 
     /// Bitmap of the neighbour, taken on screen under the caller's opaque cover,
     /// without changing `currentIndex`. The offset is restored before returning.
-    /// Longest the neighbour may take to load. `spreadDidLoad` alone sleeps 0.5 s on a backward
+    /// Longest the neighbour may take to load. `spreadDidLoad` alone may take 0.5 s on a backward
     /// (end-of-chapter) landing, so this leaves a slow device 1.5 s for WebKit.
     static let neighborLoadDeadline: TimeInterval = 2.0
 

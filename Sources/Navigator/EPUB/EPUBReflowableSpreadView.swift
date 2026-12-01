@@ -271,19 +271,104 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             await evaluateScript("readium.link = \(linkJSON);")
         }
 
-        // TODO: Better solution for delaying scrolling to pending location
-        // This delay is used to wait for the web view pagination to settle and give the CSS and webview time to layout
-        // correctly before attempting to scroll to the target progression, otherwise we might end up at the wrong spot.
-        // 0.2 seconds seems like a good value for it to work on an iPhone 5s.
-        try? await Task.sleep(seconds: 0.2)
+        await land()
+    }
 
-        let location = pendingLocation
-        await go(to: location.location, animated: location.animated)
+    /// Longest to wait for the layout before scrolling to the first location,
+    /// and for the page to hold still after that. Both were fixed delays.
+    private static let layoutTimeout: TimeInterval = 0.2
+    private static let landingTimeout: TimeInterval = 0.3
 
-        // The rendering is sometimes very slow. So in case we don't show the first page of the resource, we add
-        // a generous delay before showing the spread again.
-        let delayed = !location.location.isStart
-        try? await Task.sleep(seconds: delayed ? 0.3 : 0)
+    /// The first location has been scrolled to.
+    private var hasLanded = false
+    /// The script has reported the progression since then.
+    private var hasLandedProgression = false
+
+    override var isProgressionKnown: Bool {
+        hasLandedProgression
+    }
+
+    /// Scrolls to the pending location once the page has laid out, and again
+    /// if the layout moves under it or another location comes in meanwhile.
+    private func land() async {
+        hasLanded = false
+        hasLandedProgression = false
+        // The content inset sizes the web view, and so the columns.
+        layoutIfNeeded()
+        var layout = await settledLayout(timeout: Self.layoutTimeout)
+        let deadline = CACurrentMediaTime() + Self.landingTimeout
+
+        while !Task.isCancelled {
+            let location = pendingLocation
+            await scroll(to: location, animated: false)
+            let remaining = deadline - CACurrentMediaTime()
+            let settled = await settledLayout(timeout: max(remaining, 0))
+            if settled == layout || remaining <= 0, pendingLocation == location {
+                break
+            }
+            layout = settled
+        }
+
+        guard !Task.isCancelled else {
+            return
+        }
+        hasLanded = true
+        // The script reports on scroll events, and a landing on the first page
+        // has none.
+        await evaluateScript("window.dispatchEvent(new Event('scroll'));")
+        didCompleteGoTo()
+    }
+
+    /// The size of the laid out page, once it has stayed the same for two
+    /// frames and the fonts are in. `nil` when `timeout` comes first.
+    private func settledLayout(timeout: TimeInterval) async -> String? {
+        await ReadyResume.awaitFirst { box in
+            Task { @MainActor in
+                try? await Task.sleep(seconds: timeout)
+                box.resume(returning: nil)
+            }
+            Task { @MainActor in
+                let size = try? await self.webView.callAsyncJavaScript(
+                    """
+                    const root = document.scrollingElement;
+                    const end = performance.now() + timeout * 1000;
+                    return await new Promise((resolve) => {
+                      let last = null;
+                      let same = 0;
+                      const tick = () => {
+                        const size = [innerWidth, root?.scrollWidth, root?.scrollHeight].join(" ");
+                        same = size === last && document.fonts.status === "loaded" ? same + 1 : 0;
+                        last = size;
+                        if (same >= 2) { resolve(size); }
+                        else if (performance.now() < end) { requestAnimationFrame(tick); }
+                        else { resolve(null); }
+                      };
+                      requestAnimationFrame(tick);
+                    });
+                    """,
+                    arguments: ["timeout": timeout],
+                    in: nil,
+                    contentWorld: .page
+                )
+                box.resume(returning: size as? String)
+            }
+        }
+    }
+
+    /// Reports the landing at once. `setNeedsNotifyPagesDidChange()` waits out
+    /// a scroll, and none is running yet.
+    override func spreadDidBecomeReady() {
+        // Without frames (in the background) the script's report comes later,
+        // and takes the usual way.
+        guard hasLandedProgression else {
+            return
+        }
+        if isSuppressingProgressionUpdates {
+            previousProgression = nil
+            progressionChangedWhileSuppressed = true
+        } else {
+            delegate?.spreadViewPagesDidChange(self)
+        }
     }
 
     override func go(to direction: EPUBSpreadView.Direction, options: NavigatorGoOptions) async -> Bool {
@@ -921,24 +1006,24 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         }
     }
 
-    private struct PendingLocation {
-        var location: PageLocation
-        var animated: Bool
-    }
-
-    /// Location to scroll to in the resource once the page is loaded.
-    private var pendingLocation: PendingLocation = .init(location: .start, animated: false)
+    /// Location to scroll to in the resource once the page is laid out.
+    private var pendingLocation: PageLocation = .start
 
     override func go(to location: PageLocation, animated: Bool) async {
         ignoreProgressionUntil = 0
-        guard isSpreadLoaded else {
-            // Delays moving to the location until the document is loaded.
-            pendingLocation = PendingLocation(location: location, animated: animated)
+        guard hasLanded else {
+            // Delays moving to the location until the document is laid out.
+            pendingLocation = location
 
             await waitGoToCompletion()
             return
         }
 
+        await scroll(to: location, animated: animated)
+        didCompleteGoTo()
+    }
+
+    private func scroll(to location: PageLocation, animated: Bool) async {
         switch location {
         case let .locator(locator):
             await go(to: locator, animated: animated)
@@ -947,8 +1032,6 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         case .end:
             await scroll(toProgression: 1, animated: animated)
         }
-
-        didCompleteGoTo()
     }
 
     private func waitGoToCompletion() async {
@@ -1103,6 +1186,7 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             previousProgression = progression
         }
         progression = firstProgression ... lastProgression
+        hasLandedProgression = hasLanded
 
         if isSuppressingProgressionUpdates {
             progressionChangedWhileSuppressed = true
