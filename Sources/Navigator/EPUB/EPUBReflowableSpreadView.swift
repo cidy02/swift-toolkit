@@ -266,6 +266,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
     }
 
     override func spreadDidLoad() async {
+        landing = .pending
+
         let link = spread.first.link
         if let linkJSON = try? link.jsonString() {
             await evaluateScript("readium.link = \(linkJSON);")
@@ -279,20 +281,27 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
     private static let layoutTimeout: TimeInterval = 0.2
     private static let landingTimeout: TimeInterval = 0.3
 
-    /// The first location has been scrolled to.
-    private var hasLanded = false
-    /// The script has reported the progression since then.
-    private var hasLandedProgression = false
+    /// How far the spread is with the location it was loaded for.
+    private enum Landing {
+        case pending
+        /// Scrolled to.
+        case landed
+        /// On screen.
+        case shown
+        /// Reported to the delegate.
+        case reported
+    }
+
+    private var landing: Landing = .pending
 
     override var isProgressionKnown: Bool {
-        hasLandedProgression
+        landing == .reported && !isSuppressingProgressionUpdates
     }
 
     /// Scrolls to the pending location once the page has laid out, and again
     /// if the layout moves under it or another location comes in meanwhile.
     private func land() async {
-        hasLanded = false
-        hasLandedProgression = false
+        needsLanding = false
         // The content inset sizes the web view, and so the columns.
         layoutIfNeeded()
         var layout = await settledLayout(timeout: Self.layoutTimeout)
@@ -301,9 +310,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         while !Task.isCancelled {
             let location = pendingLocation
             await scroll(to: location, animated: false)
-            let remaining = deadline - CACurrentMediaTime()
-            let settled = await settledLayout(timeout: max(remaining, 0))
-            if settled == layout || remaining <= 0, pendingLocation == location {
+            let settled = await settledLayout(timeout: max(deadline - CACurrentMediaTime(), 0))
+            if settled == layout || CACurrentMediaTime() >= deadline, pendingLocation == location {
                 break
             }
             layout = settled
@@ -312,63 +320,78 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         guard !Task.isCancelled else {
             return
         }
-        hasLanded = true
-        // The script reports on scroll events, and a landing on the first page
-        // has none.
-        await evaluateScript("window.dispatchEvent(new Event('scroll'));")
+        landing = .landed
         didCompleteGoTo()
     }
 
-    /// The size of the laid out page, once it has stayed the same for two
-    /// frames and the fonts are in. `nil` when `timeout` comes first.
-    private func settledLayout(timeout: TimeInterval) async -> String? {
-        await ReadyResume.awaitFirst { box in
-            Task { @MainActor in
-                try? await Task.sleep(seconds: timeout)
-                box.resume(returning: nil)
-            }
-            Task { @MainActor in
-                let size = try? await self.webView.callAsyncJavaScript(
+    override func landAfterRelayouts() async {
+        while needsLanding, !Task.isCancelled {
+            landing = .pending
+            await land()
+        }
+    }
+
+    /// The size of the laid out page, once it has held for three frames with
+    /// the fonts in, or whatever it is after `timeout`.
+    ///
+    /// Never before three frames: by then the script has the width it snaps
+    /// to, and has reported the progression. Without frames (in the
+    /// background) nobody sees the page, and this waits for them.
+    private func settledLayout(timeout: TimeInterval) async -> String {
+        while !Task.isCancelled {
+            do {
+                let size = try await webView.callAsyncJavaScript(
                     """
                     const root = document.scrollingElement;
                     const end = performance.now() + timeout * 1000;
                     return await new Promise((resolve) => {
-                      let last = null;
+                      let frames = 0;
                       let same = 0;
+                      let last = null;
                       const tick = () => {
                         const size = [innerWidth, root?.scrollWidth, root?.scrollHeight].join(" ");
                         same = size === last && document.fonts.status === "loaded" ? same + 1 : 0;
                         last = size;
-                        if (same >= 2) { resolve(size); }
-                        else if (performance.now() < end) { requestAnimationFrame(tick); }
-                        else { resolve(null); }
+                        frames += 1;
+                        if (same >= 2 || (frames >= 3 && performance.now() >= end)) { resolve(size); }
+                        else { requestAnimationFrame(tick); }
                       };
                       requestAnimationFrame(tick);
+                      setTimeout(() => resolve(null), timeout * 1000 + 500);
                     });
                     """,
                     arguments: ["timeout": timeout],
                     in: nil,
                     contentWorld: .page
                 )
-                box.resume(returning: size as? String)
+                if let size = size as? String {
+                    return size
+                }
+            } catch {
+                // A page that cannot run script still has to be shown.
+                break
             }
         }
+        return ""
     }
 
     /// Reports the landing at once. `setNeedsNotifyPagesDidChange()` waits out
     /// a scroll, and none is running yet.
     override func spreadDidBecomeReady() {
-        // Without frames (in the background) the script's report comes later,
-        // and takes the usual way.
-        guard hasLandedProgression else {
+        landing = .shown
+        reportLocation()
+    }
+
+    private func reportLocation() {
+        guard
+            landing == .shown || landing == .reported,
+            progression != nil,
+            !isSuppressingProgressionUpdates
+        else {
             return
         }
-        if isSuppressingProgressionUpdates {
-            previousProgression = nil
-            progressionChangedWhileSuppressed = true
-        } else {
-            delegate?.spreadViewPagesDidChange(self)
-        }
+        landing = .reported
+        delegate?.spreadViewPagesDidChange(self)
     }
 
     override func go(to direction: EPUBSpreadView.Direction, options: NavigatorGoOptions) async -> Bool {
@@ -1006,15 +1029,14 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         }
     }
 
-    /// Location to scroll to in the resource once the page is laid out.
+    /// The location last asked for. Scrolled to once the page is laid out.
     private var pendingLocation: PageLocation = .start
 
     override func go(to location: PageLocation, animated: Bool) async {
         ignoreProgressionUntil = 0
-        guard hasLanded else {
+        pendingLocation = location
+        guard landing != .pending else {
             // Delays moving to the location until the document is laid out.
-            pendingLocation = location
-
             await waitGoToCompletion()
             return
         }
@@ -1186,11 +1208,13 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             previousProgression = progression
         }
         progression = firstProgression ... lastProgression
-        hasLandedProgression = hasLanded
 
         if isSuppressingProgressionUpdates {
             progressionChangedWhileSuppressed = true
             return
+        }
+        if landing == .shown {
+            reportLocation()
         }
         setNeedsNotifyPagesDidChange()
     }
@@ -1302,6 +1326,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             progressionChangedWhileSuppressed = false
             notifyPagesDidChange()
         }
+        // A report made meanwhile was held back.
+        reportLocation()
     }
 
     /// Cancel path. The column is already back where the gesture started, so

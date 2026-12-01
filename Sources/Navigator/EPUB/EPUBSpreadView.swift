@@ -435,6 +435,7 @@ class EPUBSpreadView: UIView, Loggable, PageView {
             onSpreadLoadedCallbacks.complete()
             showSpread()
             await awaitNextPaint()
+            await landAfterRelayouts()
             guard !Task.isCancelled else {
                 return
             }
@@ -442,6 +443,13 @@ class EPUBSpreadView: UIView, Loggable, PageView {
             spreadDidBecomeReady()
         }
     }
+
+    /// A relayout came in before the spread was ready. Nothing holds the
+    /// reader's place that early, so the spread lands again.
+    var needsLanding = false
+
+    /// To be overriden to land again while `needsLanding`.
+    func landAfterRelayouts() async {}
 
     /// To be overriden to report the location the spread landed on.
     func spreadDidBecomeReady() {}
@@ -522,6 +530,7 @@ class EPUBSpreadView: UIView, Loggable, PageView {
     /// method mark the spread ready before the initial scroll.
     func settlePresentationAfterRelayout() {
         guard isSpreadReadyForPresentation else {
+            needsLanding = true
             return
         }
         isSpreadReadyForPresentation = false

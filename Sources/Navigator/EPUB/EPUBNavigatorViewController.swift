@@ -657,9 +657,11 @@ open class EPUBNavigatorViewController: InputObservableViewController,
     /// The probe starts before this returns. WebKit still has the old column
     /// layout. A drag uses the element saved while idle: the DOM is the peek.
     private func holdReadingPositionForSizeChange() {
-        guard let spread = paginationView?.currentView as? EPUBSpreadView,
-              spread.isSpreadReadyForPresentation
-        else {
+        guard let spread = paginationView?.currentView as? EPUBSpreadView else {
+            return
+        }
+        guard spread.isSpreadReadyForPresentation else {
+            spread.needsLanding = true
             return
         }
         let turning = curlPan?.turnInFlight == true
@@ -678,7 +680,11 @@ open class EPUBNavigatorViewController: InputObservableViewController,
     /// CSS that changes columns or the fold gap. The locator is taken before
     /// the script runs, while the old columns are still on screen.
     private func holdReadingPositionBeforeCSSRelayout(of view: EPUBSpreadView) async {
-        guard view === paginationView?.currentView, view.isSpreadReadyForPresentation else {
+        guard view.isSpreadReadyForPresentation else {
+            view.needsLanding = true
+            return
+        }
+        guard view === paginationView?.currentView else {
             return
         }
         if reflowPosition.isHolding {
