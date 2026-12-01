@@ -226,6 +226,12 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             scrollView.contentInset = contentInset
 
         } else {
+            // The web view resizes inside the same bounds.
+            if !isSpreadReadyForPresentation,
+               topConstraint.constant != contentInset.top || bottomConstraint.constant != -contentInset.bottom
+            {
+                needsLanding = true
+            }
             topConstraint.constant = contentInset.top
             bottomConstraint.constant = -contentInset.bottom
             scrollView.contentInset = .zero
@@ -267,6 +273,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
 
     override func spreadDidLoad() async {
         landing = .pending
+        progression = nil
+        previousProgression = nil
 
         let link = spread.first.link
         if let linkJSON = try? link.jsonString() {
@@ -301,18 +309,23 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
     /// Scrolls to the pending location once the page has laid out, and again
     /// if the layout moves under it or another location comes in meanwhile.
     private func land() async {
-        needsLanding = false
         // The content inset sizes the web view, and so the columns.
         layoutIfNeeded()
+        needsLanding = false
         var layout = await settledLayout(timeout: Self.layoutTimeout)
         let deadline = CACurrentMediaTime() + Self.landingTimeout
+        var isLastRound = false
 
         while !Task.isCancelled {
             let location = pendingLocation
             await scroll(to: location, animated: false)
             let settled = await settledLayout(timeout: max(deadline - CACurrentMediaTime(), 0))
-            if settled == layout || CACurrentMediaTime() >= deadline, pendingLocation == location {
-                break
+            if pendingLocation == location {
+                if settled == layout || isLastRound {
+                    break
+                }
+                // Too late to wait, not to scroll on the latest layout.
+                isLastRound = CACurrentMediaTime() >= deadline
             }
             layout = settled
         }
@@ -322,6 +335,12 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         }
         landing = .landed
         didCompleteGoTo()
+
+        if progression == nil {
+            // The script's first report came before the spread took any, and a
+            // landing on the first page gives it no reason for another.
+            await evaluateScript("window.dispatchEvent(new Event('scroll'));")
+        }
     }
 
     override func landAfterRelayouts() async {
@@ -348,16 +367,17 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
                       let frames = 0;
                       let same = 0;
                       let last = null;
+                      let frame;
                       const tick = () => {
                         const size = [innerWidth, root?.scrollWidth, root?.scrollHeight].join(" ");
                         same = size === last && document.fonts.status === "loaded" ? same + 1 : 0;
                         last = size;
                         frames += 1;
                         if (same >= 2 || (frames >= 3 && performance.now() >= end)) { resolve(size); }
-                        else { requestAnimationFrame(tick); }
+                        else { frame = requestAnimationFrame(tick); }
                       };
-                      requestAnimationFrame(tick);
-                      setTimeout(() => resolve(null), timeout * 1000 + 500);
+                      frame = requestAnimationFrame(tick);
+                      setTimeout(() => { cancelAnimationFrame(frame); resolve(null); }, timeout * 1000 + 500);
                     });
                     """,
                     arguments: ["timeout": timeout],
@@ -391,6 +411,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
             return
         }
         landing = .reported
+        // What a cancelled curl goes back to.
+        previousProgression = nil
         delegate?.spreadViewPagesDidChange(self)
     }
 
@@ -1042,7 +1064,6 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         }
 
         await scroll(to: location, animated: animated)
-        didCompleteGoTo()
     }
 
     private func scroll(to location: PageLocation, animated: Bool) async {
@@ -1341,6 +1362,8 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         isSuppressingProgressionUpdates = false
         setTransitioningDataset(false)
         ignoreProgressionUntil = CACurrentMediaTime() + 0.45
+        // A report made meanwhile was held back.
+        reportLocation()
     }
 
     @objc private func reduceMotionStatusDidChange() {

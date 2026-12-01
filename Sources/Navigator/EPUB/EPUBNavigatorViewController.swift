@@ -1145,7 +1145,13 @@ open class EPUBNavigatorViewController: InputObservableViewController,
             return
         }
 
-        (currentLocation, viewport) = await computeCurrentLocationAndViewport()
+        let (location, viewport) = await computeCurrentLocationAndViewport()
+        // A hold or a turn that started meanwhile reports when it is over.
+        guard spreadView.isProgressionKnown, paginationView?.currentView === spreadView else {
+            return
+        }
+        currentLocation = location
+        self.viewport = viewport
 
         if
             let delegate = delegate,
