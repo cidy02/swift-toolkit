@@ -45,8 +45,10 @@ extension DecorationChange {
 
         switch self {
         case let .add(decoration):
+            // Not `add`: a decoration applied while its page loads is added again once the page has
+            // loaded. `update` replaces the one with the same ID.
             return serializeJSON(of: decoration)
-                .map { "group.add(\($0));" }
+                .map { "group.update(\($0));" }
         case let .remove(identifier):
             return "group.remove('\(identifier)');"
         case let .update(decoration):
